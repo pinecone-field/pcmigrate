@@ -226,9 +226,11 @@ class IndexManager:
             raise IndexSpecMismatchError(f"index {info.name!r}: " + "; ".join(problems))
 
     def wait_for_read_capacity(self, info: IndexInfo, target: TargetSpec) -> IndexInfo:
-        """Block until dedicated read nodes report Ready, so later queries hit them."""
-        if target.read_nodes is None:
-            return info
+        """Block until the index is ready and any dedicated read nodes report Ready.
+
+        Creation no longer waits for readiness inside the SDK call (a slow control plane
+        can hold that request past the client timeout), so every index is waited for here.
+        """
         deadline = self._clock() + self._timeout
         current = info
         while True:
