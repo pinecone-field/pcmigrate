@@ -319,10 +319,10 @@ in the report, then edit `pcmigrate-out/mapping.yaml`:
 - `objects[].namespace`: must not already exist in the index. Import refuses an existing
   namespace.
 - `objects[].id_template: "{_id}"` to keep the source document ids.
-- `target.declare_metadata` (default `true`) declares every mapped metadata field in the
-  index schema with its type (`string`, `integer`, `float`, `boolean`, `string_list`) as a
-  filterable field, so the index's schema shows the whole dataset rather than only the
-  vector fields. Set it to `false` to leave metadata untyped.
+- Metadata fields are not declared in the index schema: Pinecone's create API accepts only
+  the searched fields (dense, sparse, full-text), and indexes every metadata field the
+  first time a record carrying it is upserted. The index's schema shows them after the
+  import, typed from the data.
 
 ```sh
 P approve --approver <you@company.com> --out ./pcmigrate-out

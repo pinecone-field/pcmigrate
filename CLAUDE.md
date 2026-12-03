@@ -230,13 +230,13 @@ uv run pcmigrate approve --approver you@pinecone.io --out ./pcmigrate-out
   versioning, lifecycle) in create mode and only reads it in adopt mode. Teardown keeps the
   bucket and `manifest/`.
 
-## Document schema and teardown zones (2026-11-19)
+## Document schema and teardown zones (2026-11-19, corrected 2026-12-03)
 
-- `Mapping.metadata_schema_fields` merges the mapped metadata across objects into typed
-  filterable schema fields (`SCHEMA_TYPES`: epoch_seconds becomes integer); a name mapped
-  with two types, an untyped field, or a name taken by the dense, sparse, or a text field is
-  left undeclared. `prepare_index` passes them to `IndexManager.prepare(metadata=...)` when
-  `target.declare_metadata` is true (the default). Adopt mode does not compare them.
+- The create API accepts only searched schema fields (dense, sparse, full-text string).
+  Metadata-only fields, even typed and filterable, are rejected with
+  `422 Failed to deserialize the JSON body`; Pinecone indexes them on first upsert and the
+  schema then shows them. `IndexManager.document_fields` therefore never declares metadata
+  (an earlier `target.declare_metadata` option was removed).
 - `teardown --retain-zone <zone>` (repeatable) keeps a staged zone; `import` also keeps the
   replicated copies in the import bucket. `TeardownStage(retain_zones=...)`, outputs carry
   `retained_zones`.
