@@ -164,6 +164,10 @@ uv run pcmigrate approve --approver you@pinecone.io --out ./pcmigrate-out
   `validate/ground_truth.py` (exact top-k streamed from `canonical/_clean/`) in place of
   the source's `knn_sparse`, and also requires the stored sparse vectors to equal the
   generated ones. OpenAI has no sparse model; it is not a provider.
+- The Inference API refuses a request body over 2 MB with `413 Failed to buffer the request
+  body` before the model truncates. `PineconeSparseEncoder.encode` clips each text to
+  `max_tokens * 16` characters (only when `truncate: END`), packs batches by bytes
+  (`REQUEST_BYTES_BUDGET`, 1 MB) as well as by count, and halves a batch on a 413.
 
 ## Phase 7 notes (full-text search)
 
