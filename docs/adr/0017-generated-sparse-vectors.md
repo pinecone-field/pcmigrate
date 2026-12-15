@@ -74,6 +74,14 @@ That non-goal was about the dense vector, which this decision leaves untouched.
   run resumable; the report's time estimate tells the FDE what to expect before approval.
 - Generated vectors are only as good as the text chosen. The FDE picks the fields queries
   match on; the report warns when a long body will be truncated at the end.
+- The Inference API buffers the whole request before the model truncates anything and
+  answers `413 Failed to buffer the request body: length limit exceeded` above 2 MB
+  (measured on 2026-12-15: 1.95 MB accepted, 2.15 MB refused). The encoder therefore
+  clips each text to sixteen characters per model token at a word boundary when
+  `truncate` is `END` (the model reads the same tokens; indices are identical), packs
+  batches to 1 MB as well as to 96 inputs, and halves a batch the API still refuses.
+  With `truncate: NONE` nothing is clipped and a single text over the limit fails with
+  a message naming the setting.
 - The model is deterministic for a given request but not across batch compositions: the
   same text encoded alone and inside a 96-input batch returns identical indices and values
   that differ by about 0.002 (measured on 2026-10-13). Validation therefore compares the

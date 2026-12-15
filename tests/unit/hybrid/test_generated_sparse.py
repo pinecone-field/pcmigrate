@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import io
+import json
 import math
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pinecone
 import pytest
 from mypy_boto3_s3 import S3Client
 
@@ -42,9 +44,14 @@ from pcmigrate.targets.applier import Applier
 from pcmigrate.targets.emitters.vector_parquet import ImportLimits
 from pcmigrate.targets.pinecone_client import VectorRecord
 from pcmigrate.targets.sparse_encoder import (
+    REQUEST_BYTES_BUDGET,
+    TRUNCATE_CHARS_PER_TOKEN,
     PineconeSparseEncoder,
     SparseEncodingError,
     TokenThrottle,
+    clip_text,
+    pack_batches,
+    request_bytes,
 )
 from pcmigrate.validate.ground_truth import CanonicalGroundTruth
 from pcmigrate.validate.hybrid import check_hybrid
@@ -262,9 +269,12 @@ def test_transform_namespace_generates_caches_and_rejects(s3: S3Client) -> None:
 
 
 class _StubInference:
-    def __init__(self, vector_type: str = "sparse", max_batch: int = 2) -> None:
+    def __init__(
+        self, vector_type: str = "sparse", max_batch: int = 2, max_body: int | None = None
+    ) -> None:
         self.vector_type = vector_type
         self.max_batch = max_batch
+        self.max_body = max_body
         self.calls: list[dict[str, Any]] = []
 
     def get_model(self, *, model: str) -> Any:
@@ -274,6 +284,8 @@ class _StubInference:
 
     def embed(self, *, model: str, inputs: list[str], parameters: dict[str, Any]) -> Any:
         self.calls.append({"model": model, "inputs": list(inputs), "parameters": parameters})
+        if self.max_body is not None and len(json.dumps(inputs)) > self.max_body:
+            raise pinecone.ApiError("Failed to buffer the request body: length limit exceeded", 413)
         data = [
             SimpleNamespace(sparse_indices=[len(t), 99], sparse_values=[1.0, 0.5]) for t in inputs
         ]
@@ -312,6 +324,75 @@ def test_pinecone_encoder_batches_throttles_and_reports_usage() -> None:
         PineconeSparseEncoder("key", client=SimpleNamespace(inference=stub)).encode(
             ["x"], input_type="query"
         )
+
+
+def test_clip_text_keeps_what_the_model_reads_and_cuts_at_a_word() -> None:
+    cap = 4 * TRUNCATE_CHARS_PER_TOKEN
+    assert clip_text("short text", 4) == "short text"
+    text = "word " * 100
+    assert clip_text(text, 4) == text[:cap].rstrip() and len(clip_text(text, 4)) <= cap
+    assert clip_text("x" * (cap - 2) + " tail", 4) == "x" * (cap - 2)
+    assert clip_text("x" * cap + " tail", 4) == "x" * cap
+    assert clip_text("x" * (cap + 50), 4) == "x" * cap
+
+
+def test_pack_batches_respects_count_and_bytes_in_order() -> None:
+    texts = ["a" * 10, "b" * 10, "c" * 10, "d" * 100, "e"]
+    assert pack_batches(texts, 2, 1000) == [texts[:2], texts[2:4], texts[4:]]
+    assert pack_batches(texts, 96, 2 * request_bytes(texts[0])) == [
+        texts[:2],
+        [texts[2]],
+        [texts[3]],
+        [texts[4]],
+    ]
+    assert request_bytes("\u03bc") == len('"\\u03bc"') + 1
+    assert pack_batches([], 96, 10) == []
+
+
+def test_pinecone_encoder_keeps_requests_under_the_body_limit() -> None:
+    stub = _StubInference(max_batch=96, max_body=2 * 1024 * 1024)
+    encoder = PineconeSparseEncoder("key", client=SimpleNamespace(inference=stub), workers=1)
+    texts = [f"{i} " + "lorem ipsum dolor " * 5000 for i in range(96)]
+    assert len(json.dumps(texts)) > 2 * 1024 * 1024
+    vectors = encoder.encode(texts, input_type="passage")
+    assert len(vectors) == 96 and len(stub.calls) == 1
+    sent = stub.calls[0]["inputs"]
+    assert all(len(t) <= 512 * TRUNCATE_CHARS_PER_TOKEN for t in sent)
+    assert [t.split(" ", 1)[0] for t in sent] == [str(i) for i in range(96)]
+
+    stub = _StubInference(max_batch=96, max_body=2 * 1024 * 1024)
+    encoder = PineconeSparseEncoder(
+        "key", client=SimpleNamespace(inference=stub), truncate="NONE", workers=1
+    )
+    texts = [f"{i} " + "lorem " * 5000 for i in range(96)]
+    vectors = encoder.encode(texts, input_type="passage")
+    assert [v.indices[0] for v in vectors] == [len(t) for t in texts]
+    assert len(stub.calls) > 1
+    assert all(len(json.dumps(c["inputs"])) <= REQUEST_BYTES_BUDGET + 200 for c in stub.calls)
+
+
+def test_pinecone_encoder_halves_a_batch_the_api_refuses() -> None:
+    stub = _StubInference(max_batch=96, max_body=5_000)
+    encoder = PineconeSparseEncoder("key", client=SimpleNamespace(inference=stub), workers=1)
+    texts = [f"{i:02d} " + "w" * 997 for i in range(16)]
+    vectors = encoder.encode(texts, input_type="passage")
+    assert [v.indices[0] for v in vectors] == [1000] * 16
+    served = [c["inputs"] for c in stub.calls if len(json.dumps(c["inputs"])) <= 5_000]
+    assert [t for batch in served for t in batch] == texts
+    assert encoder.usage().texts == 16 and encoder.usage().requests == len(served)
+
+    stub = _StubInference(max_batch=96, max_body=100)
+    encoder = PineconeSparseEncoder("key", client=SimpleNamespace(inference=stub), workers=1)
+    with pytest.raises(SparseEncodingError, match="too large for a request"):
+        encoder.encode(["w" * 500], input_type="passage")
+
+    class _Refusing(_StubInference):
+        def embed(self, **kwargs: Any) -> Any:
+            raise pinecone.ApiError("quota", 403)
+
+    encoder = PineconeSparseEncoder("key", client=SimpleNamespace(inference=_Refusing()))
+    with pytest.raises(pinecone.ApiError, match="quota"):
+        encoder.encode(["a", "b"], input_type="passage")
 
 
 def test_token_throttle_resets_each_minute() -> None:
