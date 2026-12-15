@@ -6,6 +6,7 @@ Everything else in targets/ talks to a PineconeGateway, so unit tests substitute
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -443,13 +444,40 @@ def fetch_in_batches(
         start += len(chunk)
 
 
+CONTROL_PLANE_TIMEOUT_S = 120.0
+CREATE_RECOVERY_S = 180.0
+CREATE_RECOVERY_POLL_S = 5.0
+REQUEST_TIMEOUT_MARKERS = ("timed out", "Timeout", "timeout")
+
+
 class SdkGateway:
     """PineconeGateway backed by the official SDK."""
 
     def __init__(self, api_key: str, *, source_tag: str = "pcmigrate") -> None:
-        self._pc = pinecone.Pinecone(api_key=api_key, source_tag=source_tag)
+        self._pc = pinecone.Pinecone(
+            api_key=api_key, source_tag=source_tag, timeout=CONTROL_PLANE_TIMEOUT_S
+        )
         self._indexes: dict[str, Any] = {}
         self._schemas: dict[str, DocumentSchema | None] = {}
+
+    def _submit_create(self, name: str, submit: Callable[[], Any]) -> Any:
+        """Run a create call; if the request times out, wait for the index it created.
+
+        A BYOC control plane can hold the create request past the client's timeout while
+        it provisions read nodes. The request was still accepted, so the index shows up in
+        describe shortly after; readiness is waited for separately by the index manager.
+        """
+        try:
+            return submit()
+        except Exception as err:
+            if not any(marker in str(err) for marker in REQUEST_TIMEOUT_MARKERS):
+                raise
+            deadline = time.monotonic() + CREATE_RECOVERY_S
+            while time.monotonic() < deadline:
+                if self._pc.has_index(name):
+                    return self._pc.describe_index(name)
+                time.sleep(CREATE_RECOVERY_POLL_S)
+            raise
 
     def _remember(self, info: IndexInfo) -> IndexInfo:
         if info.host:
@@ -502,8 +530,11 @@ class SdkGateway:
             if environment
             else pinecone.ServerlessSpec(cloud=cloud, region=region, read_capacity=capacity)
         )
-        model = self._pc.create_index(
-            name=name, dimension=dimension, metric=metric, spec=spec, tags=tags
+        model = self._submit_create(
+            name,
+            lambda: self._pc.create_index(
+                name=name, dimension=dimension, metric=metric, spec=spec, tags=tags, timeout=-1
+            ),
         )
         return self._remember(_to_info(model))
 
@@ -524,12 +555,16 @@ class SdkGateway:
             if environment
             else {"deployment_type": "managed", "cloud": cloud, "region": region}
         )
-        model = self._pc.indexes.create(
-            name=name,
-            schema={"fields": {k: dict(v) for k, v in fields.items()}},
-            deployment=deployment,
-            read_capacity=dict(read_capacity) if read_capacity is not None else None,
-            tags=tags,
+        model = self._submit_create(
+            name,
+            lambda: self._pc.indexes.create(
+                name=name,
+                schema={"fields": {k: dict(v) for k, v in fields.items()}},
+                deployment=deployment,
+                read_capacity=dict(read_capacity) if read_capacity is not None else None,
+                tags=tags,
+                timeout=-1,
+            ),
         )
         return self._remember(_to_info(model))
 
