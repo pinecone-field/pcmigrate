@@ -9,10 +9,13 @@ a separate writable client for the security role mapping.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
+
+from pcmigrate.core.retry import call_with_retry, is_transient
 
 READ_POST_SUFFIXES = (
     "/_search",
@@ -41,7 +44,15 @@ def vector_page_size(dimension: int | None, *, cap: int = 1000, floor: int = 25)
     return max(floor, min(cap, TARGET_PAGE_BYTES // (dimension * VECTOR_JSON_BYTES)))
 
 
-def is_backpressure(err: Exception) -> bool:
+def is_outage(err: BaseException) -> bool:
+    """A dropped connection, a timeout, or a 5xx: worth the same request again.
+
+    Backpressure is left to the callers, which answer it with a smaller page.
+    """
+    return is_transient(err) and not is_backpressure(err)
+
+
+def is_backpressure(err: BaseException) -> bool:
     """True for the 429 OpenSearch returns when a search task exceeds its heap budget."""
     status = getattr(err, "status_code", None)
     return status == 429 or "heap usage exceeded" in str(err)
@@ -140,17 +151,28 @@ class OpenSearchClient:
     """A thin, audited wrapper over opensearch-py's low-level transport."""
 
     def __init__(
-        self, options: ConnectionOptions, *, read_only: bool = True, transport: Any = None
+        self,
+        options: ConnectionOptions,
+        *,
+        read_only: bool = True,
+        transport: Any = None,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.options = options
         self.read_only = read_only
         self.audit = RequestAudit()
         self._transport = transport
+        self._sleep = sleep
 
     def _perform(self, method: str, path: str, params: Any, body: Any) -> Any:
         if self._transport is None:
             self._transport = _build(self.options).transport
-        return self._transport.perform_request(method, path, params=params, body=body)
+        transport = self._transport
+        return call_with_retry(
+            lambda: transport.perform_request(method, path, params=params, body=body),
+            retryable=is_outage,
+            sleep=self._sleep,
+        )
 
     def request(
         self,

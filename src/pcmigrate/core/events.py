@@ -67,6 +67,15 @@ class StageFailed(Event):
     error: str
 
 
+class StageRetrying(Event):
+    """A stage failed on a transient error and will run again after a wait."""
+
+    type: Literal["stage_retrying"] = "stage_retrying"
+    error: str
+    retry: int
+    delay_s: float
+
+
 class PartitionDone(Event):
     """One partition of a stage finished."""
 
@@ -261,6 +270,8 @@ class RichLiveSink:
         elif isinstance(event, StageFailed) and stage is not None:
             self._status[stage] = StageStatus.FAILED
             self._detail[stage] = event.error[:60]
+        elif isinstance(event, StageRetrying) and stage is not None:
+            self._detail[stage] = f"retry {event.retry} in {event.delay_s:.0f}s: {event.error[:40]}"
         elif isinstance(event, PartitionDone) and stage is not None:
             self._detail[stage] = f"partition {event.partition}: {event.rows} rows"
         elif isinstance(event, ImportProgress) and stage is not None:

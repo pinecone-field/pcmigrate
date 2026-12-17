@@ -11,11 +11,11 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-import boto3
 import pinecone
 
 from pcmigrate.config.mapping import PINECONE_API_VERSION
 from pcmigrate.core.canonical import SparseVector
+from pcmigrate.core.s3 import make_aws_client
 
 TERMINAL_IMPORT_STATES = frozenset({"Completed", "Failed", "Cancelled"})
 DOCUMENT_UPSERT_MAX_DOCS = 200
@@ -279,7 +279,7 @@ class PineconeGateway(Protocol):
 
 def api_key_from_secret(secret_arn: str, region: str) -> str:
     """Read the Pinecone API key from Secrets Manager. The value never touches config."""
-    client = boto3.client("secretsmanager", region_name=region)
+    client = make_aws_client("secretsmanager", region)
     response = client.get_secret_value(SecretId=secret_arn)
     secret = response.get("SecretString")
     if not secret:
@@ -445,6 +445,7 @@ def fetch_in_batches(
 
 
 CONTROL_PLANE_TIMEOUT_S = 120.0
+SDK_RETRIES = pinecone.RetryConfig(max_retries=6)
 CREATE_RECOVERY_S = 180.0
 CREATE_RECOVERY_POLL_S = 5.0
 REQUEST_TIMEOUT_MARKERS = ("timed out", "Timeout", "timeout")
@@ -455,7 +456,10 @@ class SdkGateway:
 
     def __init__(self, api_key: str, *, source_tag: str = "pcmigrate") -> None:
         self._pc = pinecone.Pinecone(
-            api_key=api_key, source_tag=source_tag, timeout=CONTROL_PLANE_TIMEOUT_S
+            api_key=api_key,
+            source_tag=source_tag,
+            timeout=CONTROL_PLANE_TIMEOUT_S,
+            retry_config=SDK_RETRIES,
         )
         self._indexes: dict[str, Any] = {}
         self._schemas: dict[str, DocumentSchema | None] = {}

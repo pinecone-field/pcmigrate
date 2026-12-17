@@ -16,9 +16,11 @@ from pcmigrate.core.events import (
     EventBus,
     StageCompleted,
     StageFailed,
+    StageRetrying,
     StageSkipped,
     StageStarted,
 )
+from pcmigrate.core.retry import STAGE_RETRY_DELAYS_S, is_transient
 from pcmigrate.core.state import Manifest, ManifestStore, S3Lock, Stage, StageProtocol
 
 if TYPE_CHECKING:
@@ -97,6 +99,8 @@ class Pipeline:
         stages: Sequence[StageProtocol],
         *,
         after_stage: Callable[[Stage], None] | None = None,
+        retry_delays: Sequence[float] = STAGE_RETRY_DELAYS_S,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         ordered = sorted(stages, key=lambda s: s.name.position)
         names = [s.name for s in ordered]
@@ -104,6 +108,8 @@ class Pipeline:
             raise ValueError(f"duplicate stages: {names}")
         self._stages = ordered
         self._after_stage = after_stage
+        self._retry_delays = tuple(retry_delays)
+        self._sleep = sleep
 
     @property
     def stages(self) -> tuple[StageProtocol, ...]:
@@ -116,7 +122,7 @@ class Pipeline:
             for stage in self._stages:
                 if until is not None and until.precedes(stage.name):
                     break
-                self._run_one(stage, ctx)
+                self._run_with_retry(stage, ctx, lock)
                 lock.refresh()
                 if self._after_stage is not None:
                     self._after_stage(stage.name)
@@ -135,6 +141,31 @@ class Pipeline:
                 f"current plan is {lock.plan_hash[:12]}; re-run introspect and approve"
             )
         ctx.manifest.plan_hash = lock.plan_hash
+
+    def _run_with_retry(self, stage: StageProtocol, ctx: RunContext, lock: S3Lock) -> None:
+        """Run a stage again after a wait when it failed on a transient error.
+
+        Every stage resumes from its manifest record, so a retry here is the ``resume``
+        an operator would otherwise type after a dropped connection or a throttled call.
+        """
+        for retry, delay in enumerate(self._retry_delays, start=1):
+            try:
+                self._run_one(stage, ctx)
+                return
+            except PipelineError as err:
+                if not is_transient(err.cause):
+                    raise
+                ctx.events.emit(
+                    StageRetrying(
+                        stage=stage.name,
+                        error=f"{type(err.cause).__name__}: {err.cause}",
+                        retry=retry,
+                        delay_s=delay,
+                    )
+                )
+                self._sleep(delay)
+                lock.refresh()
+        self._run_one(stage, ctx)
 
     def _run_one(self, stage: StageProtocol, ctx: RunContext) -> None:
         name = stage.name

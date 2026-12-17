@@ -21,6 +21,7 @@ import pinecone
 from pcmigrate.config.mapping import DEFAULT_SPARSE_MODEL, SparseModelSpec
 from pcmigrate.core.canonical import SparseVector
 from pcmigrate.report import limits
+from pcmigrate.targets.pinecone_client import SDK_RETRIES
 
 InputType = Literal["passage", "query"]
 DEFAULT_MAX_BATCH = 96
@@ -188,7 +189,9 @@ class PineconeSparseEncoder:
         self._pc = (
             client
             if client is not None
-            else pinecone.Pinecone(api_key=api_key, source_tag="pcmigrate")
+            else pinecone.Pinecone(
+                api_key=api_key, source_tag="pcmigrate", retry_config=SDK_RETRIES
+            )
         )
         self._truncate = truncate
         self._max_tokens = max_tokens
@@ -251,7 +254,7 @@ class PineconeSparseEncoder:
     def _request(self, texts: Sequence[str], input_type: InputType) -> tuple[Any, int, int]:
         """One embed call, waiting out rate limiting; returns response, window, estimate.
 
-        The SDK retries a 429 three times; past that the minute's allowance is spent by
+        The SDK retries a 429 six times; past that the minute's allowance is spent by
         this run or another client of the project, so wait for it instead of failing the
         part and re-encoding it.
         """

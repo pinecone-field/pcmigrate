@@ -71,9 +71,9 @@ class Boto3Osis:
     """OsisControl over boto3."""
 
     def __init__(self, region: str) -> None:
-        import boto3
+        from pcmigrate.core.s3 import make_aws_client
 
-        self._osis = boto3.client("osis", region_name=region)
+        self._osis = make_aws_client("osis", region)
 
     def status(self, name: str) -> str:
         """See OsisControl."""
@@ -104,9 +104,9 @@ class Boto3Glue:
     """GlueControl over boto3."""
 
     def __init__(self, region: str) -> None:
-        import boto3
+        from pcmigrate.core.s3 import make_aws_client
 
-        self._glue = boto3.client("glue", region_name=region)
+        self._glue = make_aws_client("glue", region)
 
     def start(self, job: str, arguments: dict[str, str]) -> str:
         """See GlueControl."""

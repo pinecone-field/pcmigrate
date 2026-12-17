@@ -267,6 +267,19 @@ uv run pcmigrate approve --approver you@pinecone.io --out ./pcmigrate-out
 - `RecordValidator` rejects non-ASCII ids (`id contains non-ASCII characters`); Pinecone
   refuses them at import otherwise.
 
+## Waiting for transient failures (ADR-006, 2026-12-17)
+
+- `core/retry.py` (stdlib only): `is_transient` classifies by duck type and class name
+  (connection errors, timeouts from the client libraries, 408/429/5xx, AWS throttling codes;
+  never a bare `TimeoutError`, which the stages raise for their own waits) and
+  `call_with_retry` is the one wait loop.
+- Create boto3 clients with `core/s3.py` `make_aws_client` (standard mode, ten retries) and
+  Pinecone clients with `retry_config=SDK_RETRIES`. `OpenSearchClient._perform` retries
+  outages but not 429 backpressure.
+- `Pipeline` re-runs a stage that failed on a transient error after 30 s, 2 min, and 5 min
+  (`retry_delays`, `sleep` are injectable) and emits `stage_retrying`; tests that need a
+  transient failure to surface at once pass `retry_delays=()`.
+
 ## Cross-account import bucket (ADR-019)
 
 - `migration.import_bucket` (`config/migration.py` `ImportBucket`) names a bucket in the Pinecone
