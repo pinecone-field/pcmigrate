@@ -82,6 +82,15 @@ That non-goal was about the dense vector, which this decision leaves untouched.
   batches to 1 MB as well as to 96 inputs, and halves a batch the API still refuses.
   With `truncate: NONE` nothing is clipped and a single text over the limit fails with
   a message naming the setting.
+- `migration.embedding_tokens_per_minute` in `pcmigrate.yaml` paces the encoder under the
+  project's embedding rate limit; it is a run setting, not part of the approved mapping,
+  because the limit belongs to the Pinecone project. Unset, the encoder sends as fast as
+  its workers allow. The budget counts what the model counts: the estimate for a text
+  stops at the model's sequence limit when `truncate` is `END`, and each response's
+  `usage.total_tokens` replaces the estimate. Before 2026-12-17 the estimate was a quarter
+  of the characters sent, about four times the real count for long documents, and no
+  setting existed. The encoder also waits out `429`s past the SDK's three retries, for up
+  to 15 minutes without a success, before failing the part.
 - The model is deterministic for a given request but not across batch compositions: the
   same text encoded alone and inside a 96-input batch returns identical indices and values
   that differ by about 0.002 (measured on 2026-10-13). Validation therefore compares the

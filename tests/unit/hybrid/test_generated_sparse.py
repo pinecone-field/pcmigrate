@@ -44,6 +44,7 @@ from pcmigrate.targets.applier import Applier
 from pcmigrate.targets.emitters.vector_parquet import ImportLimits
 from pcmigrate.targets.pinecone_client import VectorRecord
 from pcmigrate.targets.sparse_encoder import (
+    RATE_LIMIT_PATIENCE_SECONDS,
     REQUEST_BYTES_BUDGET,
     TRUNCATE_CHARS_PER_TOKEN,
     PineconeSparseEncoder,
@@ -275,6 +276,7 @@ class _StubInference:
         self.vector_type = vector_type
         self.max_batch = max_batch
         self.max_body = max_body
+        self.tokens_per_text: int | None = None
         self.calls: list[dict[str, Any]] = []
 
     def get_model(self, *, model: str) -> Any:
@@ -292,7 +294,9 @@ class _StubInference:
         return SimpleNamespace(
             vector_type=self.vector_type,
             data=data,
-            usage=SimpleNamespace(total_tokens=sum(len(t.split()) for t in inputs)),
+            usage=SimpleNamespace(
+                total_tokens=sum(self.tokens_per_text or len(t.split()) for t in inputs)
+            ),
         )
 
 
@@ -393,6 +397,105 @@ def test_pinecone_encoder_halves_a_batch_the_api_refuses() -> None:
     encoder = PineconeSparseEncoder("key", client=SimpleNamespace(inference=_Refusing()))
     with pytest.raises(pinecone.ApiError, match="quota"):
         encoder.encode(["a", "b"], input_type="passage")
+
+
+def _clocked(stub: Any, **kwargs: Any) -> tuple[PineconeSparseEncoder, list[float], list[float]]:
+    clock = [0.0]
+    sleeps: list[float] = []
+    encoder = PineconeSparseEncoder(
+        "key",
+        client=SimpleNamespace(inference=stub),
+        workers=1,
+        clock=lambda: clock[0],
+        sleep=lambda s: _advance(clock, sleeps, s),
+        **kwargs,
+    )
+    return encoder, clock, sleeps
+
+
+def test_throttle_counts_what_the_model_reads_not_what_is_sent() -> None:
+    stub = _StubInference(max_batch=96)
+    stub.tokens_per_text = 512
+    encoder, clock, sleeps = _clocked(stub, tokens_per_minute=250_000)
+    texts = [f"{i} " + "lorem ipsum dolor " * 2000 for i in range(96 * 10)]
+    encoder.encode(texts, input_type="passage")
+    assert len(stub.calls) == 10 and encoder.usage().tokens == 96 * 10 * 512
+    assert clock[0] < 120.0, "ten requests of 49,152 tokens fit in two minutes of 250,000"
+    assert len(sleeps) == 1
+
+    stub = _StubInference(max_batch=96)
+    stub.tokens_per_text = 2000
+    encoder, clock, sleeps = _clocked(stub, tokens_per_minute=250_000, truncate="NONE")
+    encoder.encode(["word " * 2000] * 4, input_type="passage")
+    assert not sleeps
+    stub.tokens_per_text = 300_000
+    encoder.encode(["word " * 2000], input_type="passage")
+    encoder.encode(["word " * 2000], input_type="passage")
+    assert sleeps, "the model counted more than the estimate, and the budget heard about it"
+
+
+def test_token_throttle_settles_only_its_own_minute() -> None:
+    clock = [0.0]
+    waits: list[float] = []
+    throttle = TokenThrottle(100, clock=lambda: clock[0], sleep=lambda s: _advance(clock, waits, s))
+    window = throttle.acquire(90)
+    throttle.settle(window, 90, 10)
+    throttle.acquire(80)
+    assert not waits
+    clock[0] = 61.0
+    later = throttle.acquire(50)
+    throttle.settle(window, 0, 100)
+    throttle.acquire(50)
+    assert later != window and not waits
+    unlimited = TokenThrottle(None)
+    unlimited.settle(unlimited.acquire(10**9), 10**9, 0)
+
+
+def test_pinecone_encoder_waits_out_rate_limiting() -> None:
+    class _Limited(_StubInference):
+        refusals = 3
+
+        def embed(self, **kwargs: Any) -> Any:
+            if self.refusals:
+                self.refusals -= 1
+                raise pinecone.RateLimitError("slow down", 429, retry_after=7.0)
+            return super().embed(**kwargs)
+
+    encoder, clock, sleeps = _clocked(_Limited())
+    vectors = encoder.encode(["a b", "c"], input_type="passage")
+    assert len(vectors) == 2 and sleeps == [7.0, 7.0, 7.0]
+    assert encoder.usage().rate_limited == 3 and encoder.usage().requests == 1
+
+    stuck = _Limited()
+    stuck.refusals = 10**6
+    encoder, clock, sleeps = _clocked(stuck)
+    with pytest.raises(pinecone.RateLimitError):
+        encoder.encode(["a"], input_type="passage")
+    assert RATE_LIMIT_PATIENCE_SECONDS - 60.0 <= clock[0] <= RATE_LIMIT_PATIENCE_SECONDS
+
+
+def test_transform_passes_the_token_budget_to_the_encoder(s3: S3Client) -> None:
+    from pcmigrate.core.stages.transform import resolve_sparse_encoder
+
+    config = MigrationConfig(
+        migration_id="gen",
+        bucket=BUCKET,
+        aws_region=REGION,
+        pinecone_api_key_secret=ARN,
+        embedding_tokens_per_minute=2_700_000,
+    )
+    ctx = SimpleNamespace(config=config, extras={"pinecone_api_key": "key"})
+    encoder = resolve_sparse_encoder(ctx, SparseModelSpec())  # type: ignore[arg-type]
+    assert isinstance(encoder, PineconeSparseEncoder)
+    assert encoder._throttle._budget == 2_700_000
+    with pytest.raises(ValueError, match="embedding_tokens_per_minute"):
+        MigrationConfig(
+            migration_id="gen",
+            bucket=BUCKET,
+            aws_region=REGION,
+            pinecone_api_key_secret=ARN,
+            embedding_tokens_per_minute=10,
+        )
 
 
 def test_token_throttle_resets_each_minute() -> None:

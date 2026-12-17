@@ -9,6 +9,7 @@ migration:
   pinecone_api_key_secret: arn:aws:secretsmanager:us-east-1:000000000000:secret:placeholder
   storage_integration_id: 00000000-0000-0000-0000-000000000000   # Pinecone S3 integration id
   workers: 4
+  # embedding_tokens_per_minute: 2700000   # optional: pace generated sparse vectors under the project's embedding rate limit
   partition_rows: 1000                   # 2_000_000 in production; small here to see partitions
   canonical_part_bytes: 67108864         # 64 MiB; 256 MiB in production
   lock_ttl_seconds: 60

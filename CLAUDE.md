@@ -168,6 +168,10 @@ uv run pcmigrate approve --approver you@pinecone.io --out ./pcmigrate-out
   body` before the model truncates. `PineconeSparseEncoder.encode` clips each text to
   `max_tokens * 16` characters (only when `truncate: END`), packs batches by bytes
   (`REQUEST_BYTES_BUDGET`, 1 MB) as well as by count, and halves a batch on a 413.
+- `migration.embedding_tokens_per_minute` (unset: no client-side pacing) feeds the encoder's
+  `TokenThrottle`. Estimates stop at the model's sequence limit per text and are settled
+  against `usage.total_tokens`; a `RateLimitError` past the SDK's retries is waited out for
+  up to `RATE_LIMIT_PATIENCE_SECONDS` (15 min) before the part fails.
 
 ## Phase 7 notes (full-text search)
 
