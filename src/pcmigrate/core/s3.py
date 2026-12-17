@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import ClientError
 
 if TYPE_CHECKING:
@@ -40,9 +41,23 @@ class S3Location:
         return cls(bucket, key)
 
 
+AWS_MAX_RETRIES = 10
+
+
+def make_aws_client(service: str, region: str) -> Any:
+    """A boto3 client that backs off and retries throttling, 5xx, and dropped connections.
+
+    boto3's default gives up after four quick attempts, which a throttled Glue, OSIS, or
+    S3 call in a long stage outlasts.
+    """
+    config = Config(retries={"mode": "standard", "max_attempts": AWS_MAX_RETRIES})
+    return boto3.client(service, region_name=region, config=config)  # type: ignore[call-overload]
+
+
 def make_client(region: str) -> S3Client:
     """Create an S3 client for *region*."""
-    return boto3.client("s3", region_name=region)
+    client: S3Client = make_aws_client("s3", region)
+    return client
 
 
 def ensure_bucket(

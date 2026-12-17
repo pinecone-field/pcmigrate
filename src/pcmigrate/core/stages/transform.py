@@ -48,7 +48,12 @@ def resolve_sparse_encoder(ctx: RunContext, model: SparseModelSpec) -> SparseEnc
             "generated sparse vectors need an API key: attach ctx.extras['pinecone_api_key'] "
             "or set sparse.model.api_key_secret"
         )
-    return PineconeSparseEncoder.from_spec(str(api_key), model, workers=ctx.config.workers)
+    return PineconeSparseEncoder.from_spec(
+        str(api_key),
+        model,
+        workers=ctx.config.workers,
+        tokens_per_minute=ctx.config.embedding_tokens_per_minute,
+    )
 
 
 def sparse_enricher(

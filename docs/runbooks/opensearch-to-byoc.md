@@ -255,6 +255,7 @@ migration:
   aws_region: <region>
   pinecone_api_key_secret: arn:aws:secretsmanager:<region>:000000000000:secret:placeholder
   workers: 8
+  # embedding_tokens_per_minute: 2700000    # generated sparse only: stay under the project's embedding rate limit
   partition_rows: 2000000
   canonical_part_bytes: 268435456
   # name_prefix: <prefix>                    # optional: <prefix>-pcmigrate-<id>-... on every resource

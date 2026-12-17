@@ -54,11 +54,10 @@ def resolve_buffer(ctx: RunContext) -> ChangeBuffer:
         raise RuntimeError(
             "no buffer: attach one on ctx.extras['buffer'] or provision the SQS queue"
         )
-    import boto3
-
     from pcmigrate.core.buffer import SqsFifoBuffer
+    from pcmigrate.core.s3 import make_aws_client
 
-    return SqsFifoBuffer(boto3.client("sqs", region_name=ctx.config.aws_region), str(url))
+    return SqsFifoBuffer(make_aws_client("sqs", ctx.config.aws_region), str(url))
 
 
 def resolve_feed(ctx: RunContext) -> ChangeFeed | None:

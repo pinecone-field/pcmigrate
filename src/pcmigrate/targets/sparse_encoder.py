@@ -21,12 +21,15 @@ import pinecone
 from pcmigrate.config.mapping import DEFAULT_SPARSE_MODEL, SparseModelSpec
 from pcmigrate.core.canonical import SparseVector
 from pcmigrate.report import limits
+from pcmigrate.targets.pinecone_client import SDK_RETRIES
 
 InputType = Literal["passage", "query"]
 DEFAULT_MAX_BATCH = 96
 REQUEST_BYTES_BUDGET = limits.SPARSE_MODEL_REQUEST_MAX_BYTES // 2
 TRUNCATE_CHARS_PER_TOKEN = 16
 PAYLOAD_TOO_LARGE = 413
+RATE_LIMIT_WAIT_SECONDS = 10.0
+RATE_LIMIT_PATIENCE_SECONDS = 900.0
 
 
 class SparseEncodingError(RuntimeError):
@@ -48,6 +51,7 @@ class EncoderUsage:
     texts: int = 0
     tokens: int = 0
     requests: int = 0
+    rate_limited: int = 0
 
     def add(self, *, texts: int, tokens: int, requests: int = 1) -> None:
         """Accumulate one response."""
@@ -136,23 +140,33 @@ class TokenThrottle:
         self._sleep = sleep
         self._lock = threading.Lock()
         self._window_start = clock()
+        self._window = 0
         self._used = 0
 
-    def acquire(self, tokens: int) -> None:
-        """Block until *tokens* fit in the current minute."""
+    def acquire(self, tokens: int) -> int:
+        """Block until *tokens* fit in the current minute; return that minute's number."""
         if self._budget is None:
-            return
+            return 0
         while True:
             with self._lock:
                 now = self._clock()
                 if now - self._window_start >= 60.0:
                     self._window_start = now
+                    self._window += 1
                     self._used = 0
                 if self._used + tokens <= self._budget or self._used == 0:
                     self._used += tokens
-                    return
+                    return self._window
                 wait = 60.0 - (now - self._window_start)
             self._sleep(max(wait, 0.05))
+
+    def settle(self, window: int, estimated: int, actual: int) -> None:
+        """Replace an estimate taken in *window* with what the model counted."""
+        if self._budget is None:
+            return
+        with self._lock:
+            if window == self._window:
+                self._used = max(0, self._used + actual - estimated)
 
 
 class PineconeSparseEncoder:
@@ -175,11 +189,15 @@ class PineconeSparseEncoder:
         self._pc = (
             client
             if client is not None
-            else pinecone.Pinecone(api_key=api_key, source_tag="pcmigrate")
+            else pinecone.Pinecone(
+                api_key=api_key, source_tag="pcmigrate", retry_config=SDK_RETRIES
+            )
         )
         self._truncate = truncate
         self._max_tokens = max_tokens
         self._workers = max(1, workers)
+        self._clock = clock
+        self._sleep = sleep
         self._throttle = TokenThrottle(tokens_per_minute, clock=clock, sleep=sleep)
         self._usage = EncoderUsage()
         self._usage_lock = threading.Lock()
@@ -225,19 +243,53 @@ class PineconeSparseEncoder:
             parameters["max_tokens_per_sequence"] = self._max_tokens
         return parameters
 
+    def _estimate(self, texts: Sequence[str]) -> int:
+        """Tokens the model will count: it stops at its sequence limit when truncating."""
+        estimates = (estimate_tokens(t) for t in texts)
+        if self._truncate != "END":
+            return sum(estimates)
+        cap = self._max_tokens or self.limits().max_tokens
+        return sum(min(e, cap) for e in estimates)
+
+    def _request(self, texts: Sequence[str], input_type: InputType) -> tuple[Any, int, int]:
+        """One embed call, waiting out rate limiting; returns response, window, estimate.
+
+        The SDK retries a 429 six times; past that the minute's allowance is spent by
+        this run or another client of the project, so wait for it instead of failing the
+        part and re-encoding it.
+        """
+        estimate = self._estimate(texts)
+        limited_since: float | None = None
+        while True:
+            window = self._throttle.acquire(estimate)
+            try:
+                response = self._pc.inference.embed(
+                    model=self.model, inputs=list(texts), parameters=self._parameters(input_type)
+                )
+            except pinecone.RateLimitError as err:
+                now = self._clock()
+                limited_since = now if limited_since is None else limited_since
+                delay = min(max(err.retry_after or RATE_LIMIT_WAIT_SECONDS, 1.0), 60.0)
+                if now - limited_since + delay > RATE_LIMIT_PATIENCE_SECONDS:
+                    raise
+                with self._usage_lock:
+                    self._usage.rate_limited += 1
+                self._sleep(delay)
+                continue
+            return response, window, estimate
+
     def _embed(self, texts: Sequence[str], input_type: InputType) -> list[SparseVector]:
-        self._throttle.acquire(sum(estimate_tokens(t) for t in texts))
-        response = self._pc.inference.embed(
-            model=self.model, inputs=list(texts), parameters=self._parameters(input_type)
-        )
+        response, window, estimate = self._request(texts, input_type)
         if getattr(response, "vector_type", "sparse") != "sparse":
             raise SparseEncodingError(f"{self.model} returned {response.vector_type} vectors")
         data = list(response.data)
         if len(data) != len(texts):
             raise SparseEncodingError(f"{self.model} returned {len(data)} vectors for {len(texts)}")
-        usage = getattr(response, "usage", None)
+        tokens = int(getattr(getattr(response, "usage", None), "total_tokens", 0) or 0)
+        if tokens:
+            self._throttle.settle(window, estimate, tokens)
         with self._usage_lock:
-            self._usage.add(texts=len(texts), tokens=int(getattr(usage, "total_tokens", 0) or 0))
+            self._usage.add(texts=len(texts), tokens=tokens)
         return [
             SparseVector(
                 [int(i) for i in item.sparse_indices], [float(v) for v in item.sparse_values]
